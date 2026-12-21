@@ -179,6 +179,28 @@ jobs:
             if (eq(n, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)shimGIPA;
             if (eq(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)shimGDPA;
             if (!i || isWsi(n)) return nextGIPA(i, n);
+                      if (eq(n, "vkGetPhysicalDeviceProperties")) {
+              static PFN_vkGetPhysicalDeviceProperties f1;
+              f1 = (PFN_vkGetPhysicalDeviceProperties)layerGIPA(i, n);
+              if (!f1) f1 = (PFN_vkGetPhysicalDeviceProperties)nextGIPA(i, n);
+              if (!f1) return nullptr;
+              PFN_vkGetPhysicalDeviceProperties w = [](VkPhysicalDevice d, VkPhysicalDeviceProperties* p) {
+                f1(d, p);
+                strlcat(p->deviceName, " +MB", sizeof p->deviceName);
+              };
+              return (PFN_vkVoidFunction)w;
+            }
+            if (eq(n, "vkGetPhysicalDeviceProperties2") || eq(n, "vkGetPhysicalDeviceProperties2KHR")) {
+              static PFN_vkGetPhysicalDeviceProperties2 f2;
+              f2 = (PFN_vkGetPhysicalDeviceProperties2)layerGIPA(i, n);
+              if (!f2) f2 = (PFN_vkGetPhysicalDeviceProperties2)nextGIPA(i, n);
+              if (!f2) return nullptr;
+              PFN_vkGetPhysicalDeviceProperties2 w = [](VkPhysicalDevice d, VkPhysicalDeviceProperties2* p) {
+                f2(d, p);
+                strlcat(p->properties.deviceName, " +MB", sizeof p->properties.deviceName);
+              };
+              return (PFN_vkVoidFunction)w;
+            }
             auto p = layerGIPA(i, n);
             return p ? p : nextGIPA(i, n);
           }
