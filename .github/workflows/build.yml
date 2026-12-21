@@ -1,0 +1,288 @@
+name: MaliBridge zip
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: MaliBridge repo
+        default: ASEbrahim/MaliBridge
+  push:
+    paths: [.github/workflows/build.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ inputs.repo || 'ASEbrahim/MaliBridge' }}
+    steps:
+      - name: Get latest MaliBridge
+        run: |
+          REF=$(gh api "repos/$REPO/releases/latest" --jq .tag_name) || REF=main
+          git clone --depth 1 --recurse-submodules --branch "$REF" "https://github.com/$REPO.git" mb
+          if [ ! -f mb/layer/layer.cpp ]; then
+            rm -rf mb
+            REF=main
+            git clone --depth 1 --recurse-submodules --branch main "https://github.com/$REPO.git" mb
+          fi
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          echo "SHA=$(git -C mb rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build MaliBridge layer
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          cmake -S mb -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384
+          cmake --build build --target VkLayer_malibridge_compat -j 4
+
+      - name: Write shim
+        run: |
+          cat > shim.cpp <<'EOF'
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/system_properties.h>
+          #include <vulkan/vulkan.h>
+          #include <vulkan/vk_layer.h>
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__)
+
+          struct hw_module_t;
+          struct hw_device_t;
+          struct hw_module_methods_t {
+            int (*open)(const hw_module_t*, const char*, hw_device_t**);
+          };
+          struct hw_module_t {
+            uint32_t tag;
+            uint16_t module_api_version, hal_api_version;
+            const char *id, *name, *author;
+            hw_module_methods_t* methods;
+            void* dso;
+            uint64_t reserved[25];
+          };
+          struct hw_device_t {
+            uint32_t tag, version;
+            hw_module_t* module;
+            uint64_t reserved[12];
+            int (*close)(hw_device_t*);
+          };
+          struct hwvulkan_device_t {
+            hw_device_t common;
+            PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
+            PFN_vkCreateInstance CreateInstance;
+            PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
+          };
+          extern "C" __attribute__((visibility("default"))) hw_module_t HMI;
+
+          static hwvulkan_device_t* real;
+          static hwvulkan_device_t mine;
+          static VkInstance inst;
+          static PFN_vkGetInstanceProcAddr layerGIPA;
+          static PFN_vkGetDeviceProcAddr layerGDPA;
+          static bool eq(const char* a, const char* b) { return !strcmp(a, b); }
+
+          // Android WSI entry points go straight to the stock driver.
+          static bool isWsi(const char* n) {
+            return !strncmp(n, "vkGetSwapchainGrallocUsage", 26) ||
+                   eq(n, "vkAcquireImageANDROID") ||
+                   eq(n, "vkQueueSignalReleaseImageANDROID");
+          }
+          static const void* strip(const void* p, VkStructureType t) {
+            auto* h = (const VkBaseInStructure*)p;
+            return h && h->sType == t ? h->pNext : p;
+          }
+
+          static VKAPI_ATTR VkResult VKAPI_CALL realCreateInstance(
+              const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out) {
+            VkInstanceCreateInfo c = *ci;
+            c.pNext = strip(c.pNext, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+            VkResult r = real->CreateInstance(&c, a, out);
+            if (r == VK_SUCCESS) inst = *out;
+            LOG("stock vkCreateInstance = %d", r);
+            return r;
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL realCreateDevice(VkPhysicalDevice pd,
+              const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
+            VkDeviceCreateInfo c = *ci;
+            c.pNext = strip(c.pNext, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+            auto f = (PFN_vkCreateDevice)real->GetInstanceProcAddr(inst, "vkCreateDevice");
+            VkResult r = f ? f(pd, &c, a, out) : VK_ERROR_INITIALIZATION_FAILED;
+            LOG("stock vkCreateDevice = %d", r);
+            return r;
+          }
+          static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL nextGDPA(VkDevice d, const char* n) {
+            auto f = (PFN_vkGetDeviceProcAddr)real->GetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+            return f ? f(d, n) : nullptr;
+          }
+          static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL nextGIPA(VkInstance i, const char* n) {
+            if (eq(n, "vkCreateInstance")) return (PFN_vkVoidFunction)realCreateInstance;
+            if (eq(n, "vkCreateDevice")) return (PFN_vkVoidFunction)realCreateDevice;
+            if (eq(n, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)nextGIPA;
+            if (eq(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)nextGDPA;
+            if (eq(n, "vkEnumerateInstanceExtensionProperties"))
+              return (PFN_vkVoidFunction)real->EnumerateInstanceExtensionProperties;
+            return real->GetInstanceProcAddr(i ? i : inst, n);
+          }
+
+          static VKAPI_ATTR VkResult VKAPI_CALL shimCreateInstance(
+              const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out) {
+            auto f = (PFN_vkCreateInstance)layerGIPA(nullptr, "vkCreateInstance");
+            if (!f) { LOG("layer has no vkCreateInstance"); return VK_ERROR_INITIALIZATION_FAILED; }
+            VkLayerInstanceLink link{};
+            link.pfnNextGetInstanceProcAddr = nextGIPA;
+            VkLayerInstanceCreateInfo chain{};
+            chain.sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO;
+            chain.pNext = ci->pNext;
+            chain.function = VK_LAYER_LINK_INFO;
+            chain.u.pLayerInfo = &link;
+            VkInstanceCreateInfo c = *ci;
+            c.pNext = &chain;
+            VkResult r = f(&c, a, out);
+            LOG("MaliBridge vkCreateInstance = %d", r);
+            return r;
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL shimCreateDevice(VkPhysicalDevice pd,
+              const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
+            auto f = (PFN_vkCreateDevice)layerGIPA(inst, "vkCreateDevice");
+            if (!f) { LOG("layer has no vkCreateDevice"); return VK_ERROR_INITIALIZATION_FAILED; }
+            VkLayerDeviceLink link{};
+            link.pfnNextGetInstanceProcAddr = nextGIPA;
+            link.pfnNextGetDeviceProcAddr = nextGDPA;
+            VkLayerDeviceCreateInfo chain{};
+            chain.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+            chain.pNext = ci->pNext;
+            chain.function = VK_LAYER_LINK_INFO;
+            chain.u.pLayerInfo = &link;
+            VkDeviceCreateInfo c = *ci;
+            c.pNext = &chain;
+            VkResult r = f(pd, &c, a, out);
+            LOG("MaliBridge vkCreateDevice = %d", r);
+            return r;
+          }
+          static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL shimGDPA(VkDevice d, const char* n) {
+            if (!n) return nullptr;
+            if (eq(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)shimGDPA;
+            if (isWsi(n)) return nextGDPA(d, n);
+            auto p = layerGDPA(d, n);
+            return p ? p : nextGDPA(d, n);
+          }
+          static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL shimGIPA(VkInstance i, const char* n) {
+            if (!n) return nullptr;
+            if (eq(n, "vkCreateInstance")) return (PFN_vkVoidFunction)shimCreateInstance;
+            if (eq(n, "vkCreateDevice")) return (PFN_vkVoidFunction)shimCreateDevice;
+            if (eq(n, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)shimGIPA;
+            if (eq(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)shimGDPA;
+            if (!i || isWsi(n)) return nextGIPA(i, n);
+            auto p = layerGIPA(i, n);
+            return p ? p : nextGIPA(i, n);
+          }
+
+          static bool tryDriver(void* so, const char* path) {
+            if (!so) return false;
+            auto* m = (hw_module_t*)dlsym(so, "HMI");
+            if (!m || m == &HMI || !m->methods || !m->id || !eq(m->id, "vulkan")) return false;
+            hw_device_t* d = nullptr;
+            if (m->methods->open(m, "vk0", &d) || !d) return false;
+            real = (hwvulkan_device_t*)d;
+            LOG("stock driver: %s", path);
+            return true;
+          }
+          static bool openPath(const char* path, const char* name) {
+            if (tryDriver(dlopen(path, RTLD_NOW | RTLD_LOCAL), path)) return true;
+            void* v = dlopen("libvndksupport.so", RTLD_NOW);
+            auto load = v ? (void* (*)(const char*, int))dlsym(v, "android_load_sphal_library")
+                          : nullptr;
+            return load && tryDriver(load(name, RTLD_NOW | RTLD_LOCAL), name);
+          }
+          static bool openStock() {
+            const char* props[] = {"ro.hardware.vulkan", "ro.board.platform", "ro.hardware",
+                                   "ro.product.board", "ro.arch"};
+            const char* dirs[] = {"/vendor/lib64/hw/", "/odm/lib64/hw/", "/system/lib64/hw/"};
+            for (int i = 0; i < 6; i++) {
+              char v[PROP_VALUE_MAX] = "mali";
+              if (i < 5 && __system_property_get(props[i], v) <= 0) continue;
+              for (auto* dir : dirs) {
+                char name[160], path[240];
+                snprintf(name, sizeof name, "vulkan.%s.so", v);
+                snprintf(path, sizeof path, "%s%s", dir, name);
+                if (openPath(path, name)) return true;
+              }
+            }
+            return openPath("/vendor/lib64/egl/libGLES_mali.so", "libGLES_mali.so");
+          }
+          static bool openLayer() {
+            const char* name = "libVkLayer_malibridge_compat.so";
+            char path[1024] = "";
+            Dl_info info{};
+            void* so = nullptr;
+            if (dladdr((void*)&openLayer, &info) && info.dli_fname) {
+              const char* slash = strrchr(info.dli_fname, '/');
+              if (slash) {
+                snprintf(path, sizeof path, "%.*s/%s",
+                         (int)(slash - info.dli_fname), info.dli_fname, name);
+                so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+              }
+            }
+            if (!so) so = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+            if (!so) { LOG("layer load failed: %s", dlerror()); return false; }
+            layerGIPA = (PFN_vkGetInstanceProcAddr)dlsym(so, "vkGetInstanceProcAddr");
+            layerGDPA = (PFN_vkGetDeviceProcAddr)dlsym(so, "vkGetDeviceProcAddr");
+            return layerGIPA && layerGDPA;
+          }
+          static int closeDevice(hw_device_t*) { return 0; }
+          static int openDevice(const hw_module_t* m, const char* id, hw_device_t** out) {
+            LOG("shim open");
+            if (!id || !eq(id, "vk0")) return -ENOENT;
+            if (!real && !openStock()) { LOG("stock Mali driver not found"); return -ENODEV; }
+            if (!layerGIPA && !openLayer()) return -ENODEV;
+            mine.common.tag = 0x48574454;
+            mine.common.version = real->common.version;
+            mine.common.module = const_cast<hw_module_t*>(m);
+            mine.common.close = closeDevice;
+            mine.EnumerateInstanceExtensionProperties = real->EnumerateInstanceExtensionProperties;
+            mine.CreateInstance = shimCreateInstance;
+            mine.GetInstanceProcAddr = shimGIPA;
+            *out = &mine.common;
+            LOG("shim ready");
+            return 0;
+          }
+          static hw_module_methods_t methods = {openDevice};
+          hw_module_t HMI = {0x48574D54, 1, 0x0100, "vulkan", "MaliBridge shim",
+                             "MaliBridge shim", &methods, nullptr, {}};
+          EOF
+
+      - name: Build shim and zip
+        run: |
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          HEADER=$(find "$PWD/mb" -path '*/vulkan/vk_layer.h' | head -n 1)
+          LAYER=$(find build -name '*VkLayer_malibridge_compat.so' | head -n 1)
+          test -n "$HEADER"
+          test -n "$LAYER"
+          mkdir out
+          "$BIN/clang++" --target=aarch64-linux-android26 -std=c++17 -O2 -fPIC -shared \
+            -fvisibility=hidden -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            -Wl,-soname,libvulkan_malibridge.so -I"$(dirname "$(dirname "$HEADER")")" \
+            shim.cpp -o out/libvulkan_malibridge.so -llog -ldl
+          cp "$LAYER" out/libVkLayer_malibridge_compat.so
+          "$BIN/llvm-strip" --strip-unneeded out/*.so
+          "$BIN/llvm-nm" -D --defined-only out/libvulkan_malibridge.so | grep -w HMI
+          "$BIN/llvm-nm" -D --defined-only out/libVkLayer_malibridge_compat.so | grep -w vkGetInstanceProcAddr
+          "$BIN/llvm-readelf" -d out/*.so | grep NEEDED
+          jq -n --arg v "$REF" '{schemaVersion:1, name:("MaliBridge "+$v),
+            description:"MaliBridge over the stock Mali driver", author:"MaliBridge + shim",
+            packageVersion:"1", vendor:"ARM", driverVersion:$v, minApi:28,
+            libraryName:"libvulkan_malibridge.so"}' > out/meta.json
+          cd out
+          zip -9 "../MaliBridge-${REF//\//_}-adrenotools.zip" ./*
+
+      - name: Publish
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" MaliBridge-*-adrenotools.zip \
+            --repo "$GITHUB_REPOSITORY" --title "MaliBridge $REF" \
+            --notes "Source: https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later). Shim source: build.yml in this repo."
