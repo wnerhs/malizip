@@ -278,7 +278,235 @@ jobs:
           hw_module_t HMI = {0x48574D54, 1, 0x0100, "vulkan", "MaliBridge shim",
                              "MaliBridge shim", &methods, nullptr, {}};
           EOF
+      - name: Add placed maps
+        run: |
+          cat > placed.h <<'EOF'
+          #include <fcntl.h>
+          #include <linux/dma-heap.h>
+          #include <sys/ioctl.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <mutex>
+          #include <unordered_map>
+          #include <vector>
 
+          struct Mem { int fd; VkDeviceSize size; void* at; size_t len; };
+          static std::mutex memLock;
+          static std::unordered_map<VkDeviceMemory, Mem> mems;
+          static VkPhysicalDevice gpu;
+          static thread_local bool want;
+
+          static PFN_vkVoidFunction realDev(VkDevice d, const char* n) {
+            auto f = (PFN_vkGetDeviceProcAddr)real->GetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+            return f ? f(d, n) : nullptr;
+          }
+
+          // Adds the dma-buf import extensions when the stock driver has them.
+          struct ExtList {
+            std::vector<const char*> names;
+            ExtList(VkPhysicalDevice pd, VkDeviceCreateInfo* c) {
+              gpu = pd;
+              for (uint32_t i = 0; i < c->enabledExtensionCount; i++)
+                names.push_back(c->ppEnabledExtensionNames[i]);
+              auto f = (PFN_vkEnumerateDeviceExtensionProperties)
+                  real->GetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties");
+              uint32_t n = 0;
+              if (!f || f(pd, nullptr, &n, nullptr) != VK_SUCCESS) return;
+              std::vector<VkExtensionProperties> have(n);
+              if (f(pd, nullptr, &n, have.data()) != VK_SUCCESS) return;
+              for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"}) {
+                bool on = false, ok = false;
+                for (auto* e : names) on |= eq(e, w);
+                for (uint32_t i = 0; i < n; i++) ok |= eq(have[i].extensionName, w);
+                if (!ok) LOG("placed: driver lacks %s", w);
+                if (ok && !on) names.push_back(w);
+              }
+              c->enabledExtensionCount = (uint32_t)names.size();
+              c->ppEnabledExtensionNames = names.data();
+            }
+          };
+
+          static uint32_t visibleTypes() {
+            auto f = (PFN_vkGetPhysicalDeviceMemoryProperties)
+                real->GetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties");
+            if (!f || !gpu) return 0;
+            VkPhysicalDeviceMemoryProperties p{};
+            f(gpu, &p);
+            uint32_t bits = 0;
+            for (uint32_t i = 0; i < p.memoryTypeCount; i++)
+              if (p.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) bits |= 1u << i;
+            return bits;
+          }
+          static bool plainChain(const void* p) {
+            for (auto* h = (const VkBaseInStructure*)p; h; h = h->pNext)
+              if (h->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
+                  h->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) return false;
+            return true;
+          }
+          static int heapAlloc(VkDeviceSize size) {
+            static int heap = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+            if (heap < 0) { LOG("placed: cannot open dma-heap"); return -1; }
+            dma_heap_allocation_data q{};
+            q.len = size;
+            q.fd_flags = O_RDWR | O_CLOEXEC;
+            if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &q) < 0) {
+              LOG("placed: dma-heap failed for %llu bytes, errno %d", (unsigned long long)size, errno);
+              return -1;
+            }
+            return (int)q.fd;
+          }
+
+          static VKAPI_ATTR VkResult VKAPI_CALL lowAllocate(VkDevice d,
+              const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+            auto alloc = (PFN_vkAllocateMemory)realDev(d, "vkAllocateMemory");
+            bool use = want;
+            want = false;
+            uint32_t vis = use ? visibleTypes() : 0;
+            if (use && ((vis >> ai->memoryTypeIndex) & 1) && plainChain(ai->pNext)) {
+              VkDeviceSize size = (ai->allocationSize + 4095) & ~(VkDeviceSize)4095;
+              int fd = heapAlloc(size);
+              if (fd >= 0) {
+                int keep = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                auto q = (PFN_vkGetMemoryFdPropertiesKHR)realDev(d, "vkGetMemoryFdPropertiesKHR");
+                VkMemoryFdPropertiesKHR fp{};
+                fp.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+                VkResult r = q ? q(d, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp)
+                               : VK_ERROR_EXTENSION_NOT_PRESENT;
+                uint32_t bits = fp.memoryTypeBits & vis;
+                if (r == VK_SUCCESS && bits && keep >= 0) {
+                  VkImportMemoryFdInfoKHR im{};
+                  im.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+                  im.pNext = ai->pNext;
+                  im.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                  im.fd = fd;
+                  VkMemoryAllocateInfo c = *ai;
+                  c.pNext = &im;
+                  c.allocationSize = size;
+                  if (!((bits >> c.memoryTypeIndex) & 1)) c.memoryTypeIndex = __builtin_ctz(bits);
+                  r = alloc(d, &c, a, out);
+                  if (r == VK_SUCCESS) {
+                    std::lock_guard<std::mutex> g(memLock);
+                    mems[*out] = {keep, size, nullptr, 0};
+                    if (size >= (16u << 20)) LOG("placed: %llu MiB shared", (unsigned long long)(size >> 20));
+                    return r;
+                  }
+                }
+                LOG("placed: import failed %d, types 0x%x", r, fp.memoryTypeBits);
+                if (keep >= 0) close(keep);
+                close(fd);
+              }
+            }
+            return alloc(d, ai, a, out);
+          }
+
+          static PFN_vkAllocateMemory upAllocate;
+          static PFN_vkFreeMemory upFree;
+          static PFN_vkMapMemory2 upMap2;
+          static PFN_vkUnmapMemory2 upUnmap2;
+          static PFN_vkUnmapMemory upUnmap;
+
+          static VKAPI_ATTR VkResult VKAPI_CALL hiAllocate(VkDevice d,
+              const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+            want = true;
+            VkResult r = upAllocate(d, ai, a, out);
+            want = false;
+            return r;
+          }
+          static bool dropMap(VkDeviceMemory m, bool reserve) {
+            std::lock_guard<std::mutex> g(memLock);
+            auto it = mems.find(m);
+            if (it == mems.end() || !it->second.at) return false;
+            if (reserve)
+              mmap(it->second.at, it->second.len, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            else
+              munmap(it->second.at, it->second.len);
+            it->second.at = nullptr;
+            return true;
+          }
+          static VKAPI_ATTR void VKAPI_CALL hiFree(VkDevice d, VkDeviceMemory m,
+                                                    const VkAllocationCallbacks* a) {
+            dropMap(m, false);
+            {
+              std::lock_guard<std::mutex> g(memLock);
+              auto it = mems.find(m);
+              if (it != mems.end()) { close(it->second.fd); mems.erase(it); }
+            }
+            upFree(d, m, a);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL hiMap2(VkDevice d, const VkMemoryMapInfo* mi, void** out) {
+            const VkMemoryMapPlacedInfoEXT* pi = nullptr;
+            if (mi->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
+              for (auto* h = (const VkBaseInStructure*)mi->pNext; h; h = h->pNext)
+                if (h->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT)
+                  pi = (const VkMemoryMapPlacedInfoEXT*)h;
+            if (!pi) return upMap2(d, mi, out);
+            std::lock_guard<std::mutex> g(memLock);
+            auto it = mems.find(mi->memory);
+            if (it == mems.end()) { LOG("placed: memory is not shared"); return VK_ERROR_MEMORY_MAP_FAILED; }
+            Mem& m = it->second;
+            size_t len = mi->size == VK_WHOLE_SIZE ? m.size - mi->offset : mi->size;
+            void* p = mmap(pi->pPlacedAddress, len, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_FIXED, m.fd, (off_t)mi->offset);
+            if (p == MAP_FAILED) {
+              LOG("placed: mmap failed, errno %d", errno);
+              return VK_ERROR_MEMORY_MAP_FAILED;
+            }
+            m.at = p;
+            m.len = len;
+            *out = p;
+            LOG("placed: mapped %zu bytes at %p", len, p);
+            return VK_SUCCESS;
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL hiUnmap2(VkDevice d, const VkMemoryUnmapInfo* u) {
+            if (dropMap(u->memory, u->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT)) return VK_SUCCESS;
+            return upUnmap2(d, u);
+          }
+          static VKAPI_ATTR void VKAPI_CALL hiUnmap(VkDevice d, VkDeviceMemory m) {
+            if (!dropMap(m, false)) upUnmap(d, m);
+          }
+
+          static PFN_vkVoidFunction lowHook(const char* n, PFN_vkVoidFunction p) {
+            return p && eq(n, "vkAllocateMemory") ? (PFN_vkVoidFunction)lowAllocate : p;
+          }
+          static PFN_vkVoidFunction highHook(const char* n, PFN_vkVoidFunction p) {
+            if (!p) return p;
+            if (eq(n, "vkAllocateMemory")) {
+              upAllocate = (PFN_vkAllocateMemory)p; return (PFN_vkVoidFunction)hiAllocate;
+            }
+            if (eq(n, "vkFreeMemory")) {
+              upFree = (PFN_vkFreeMemory)p; return (PFN_vkVoidFunction)hiFree;
+            }
+            if (eq(n, "vkMapMemory2") || eq(n, "vkMapMemory2KHR")) {
+              upMap2 = (PFN_vkMapMemory2)p; return (PFN_vkVoidFunction)hiMap2;
+            }
+            if (eq(n, "vkUnmapMemory2") || eq(n, "vkUnmapMemory2KHR")) {
+              upUnmap2 = (PFN_vkUnmapMemory2)p; return (PFN_vkVoidFunction)hiUnmap2;
+            }
+            if (eq(n, "vkUnmapMemory")) {
+              upUnmap = (PFN_vkUnmapMemory)p; return (PFN_vkVoidFunction)hiUnmap;
+            }
+            return p;
+          }
+          EOF
+          cat > patch.py <<'EOF'
+          s = open("shim.cpp").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          a = "static VKAPI_ATTR VkResult VKAPI_CALL realCreateInstance("
+          rep(a, '#include "placed.h"\n' + a)
+          a = "VkResult r = f ? f(pd, &c, a, out) : VK_ERROR_INITIALIZATION_FAILED;"
+          rep(a, "ExtList ext(pd, &c);\n  " + a)
+          rep("return f ? f(d, n) : nullptr;", "return lowHook(n, f ? f(d, n) : nullptr);")
+          rep("return real->GetInstanceProcAddr(i ? i : inst, n);",
+              "return lowHook(n, real->GetInstanceProcAddr(i ? i : inst, n));")
+          rep("return p ? p : nextGDPA(d, n);", "return highHook(n, p ? p : nextGDPA(d, n));")
+          rep("return p ? p : nextGIPA(i, n);", "return highHook(n, p ? p : nextGIPA(i, n));")
+          open("shim.cpp", "w").write(s)
+          EOF
+          python3 patch.py
       - name: Build shim and zip
         run: |
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
