@@ -1,0 +1,134 @@
+name: Release
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/release.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PACK_NAME: Lapwing
+      PACK_AUTHOR: Unofficial community build
+      PACK_TEXT: "Unofficial modified build. Based on MaliBridge by ASEbrahim - https://github.com/ASEbrahim/MaliBridge (GPL-3.0-or-later)"
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+      LAB: ${{ github.repository_owner }}/malizip-lab
+    steps:
+      - name: Load recipes
+        run: |
+          git clone --depth 1 "https://github.com/$LAB.git" labrepo
+          take() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              labrepo/.github/workflows/lab.yml > "$2"
+            test -s "$2" || { echo "Step not found in lab.yml: $1"; exit 1; }
+          }
+          take "Load stable recipe" l1.sh
+          take "Add overlap and merge" l2.sh
+          take "Add switches" l3.sh
+          take "Build base" l4.sh
+          take "Build experiments" l5.sh
+          bash -e l1.sh
+
+      - name: Get latest upstream
+        run: bash -e s1.sh
+
+      - name: Build upstream layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+
+      - name: Add limit
+        run: |
+          cat > limit.py <<'EOF'
+          s = open("placed.h").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          a = 'static bool overlapOn() { static bool v = envOn("MBSHIM_OVERLAP", "overlap"); return v; }'
+          rep(a, a + '\nstatic bool limitOn() { static bool v = envOn("MBSHIM_LIMIT", "limit"); return v; }')
+          rep("if (work && (src & (S_ALL | S_CT))) { C[cKeep]++; return 2; }",
+              "if (work && (src & (S_ALL | S_CT))) {\n"
+              "    if (limitOn()) {\n"
+              "      if (dst & S_ALL) s.work = false;\n"
+              "      return 3;\n"
+              "    }\n"
+              "    C[cKeep]++;\n"
+              "    return 2;\n"
+              "  }")
+          rep("nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,",
+              "nBar1(cb, (VkPipelineStageFlags)(act == 3 ? (S_GFX | S_CT) : S_GFX), "
+              "(VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,")
+          rep("x[0].srcStageMask = S_GFX;", "x[0].srcStageMask = act == 3 ? (S_GFX | S_CT) : S_GFX;")
+          open("placed.h", "w").write(s)
+          EOF
+          python3 limit.py
+
+      - name: Write notice
+        run: |
+          {
+            echo "$PACK_NAME is an unofficial, modified build. It is not MaliBridge and is not made or endorsed by its author."
+            echo
+            echo "MaliBridge by ASEbrahim"
+            echo "https://github.com/ASEbrahim/MaliBridge"
+            echo "Built from commit $SHA, combined with an added driver shim."
+            echo
+            echo "Licence: GPL-3.0-or-later. Source and scripts: https://github.com/$GITHUB_REPOSITORY/releases"
+            if [ -f mb/NOTICE ]; then echo; echo "---- Upstream NOTICE ----"; cat mb/NOTICE; fi
+          } > NOTICE.txt
+          test -f mb/LICENSE && cp mb/LICENSE LICENSE.txt
+          cat NOTICE.txt
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build packages
+        run: |
+          sed -i -e '/^variant [a-z]/d' \
+            -e "s/LAB-/$PACK_NAME-/g" \
+            -e 's/\.driverVersion=\$n/& | .author=env.PACK_AUTHOR | .description=env.PACK_TEXT/' \
+            -e 's/^\( *\)cp -r out exp$/&\n\1cp NOTICE.txt exp\//' l5.sh
+          echo 'variant base ""' >> l5.sh
+          echo 'variant safe "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"' >> l5.sh
+          echo 'variant fast "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1"' >> l5.sh
+          bash -e l5.sh
+          for z in "$PACK_NAME"-*.zip; do
+            echo "== $z"
+            unzip -l "$z"
+            unzip -p "$z" meta.json
+          done
+
+      - name: Pack source
+        run: |
+          tar czf "$PACK_NAME-source-b$GITHUB_RUN_NUMBER.tar.gz" --exclude=.git \
+            mb shim.cpp placed.h NOTICE.txt LICENSE.txt stable/.github labrepo/.github
+
+      - name: Publish
+        run: |
+          cat > notes.md <<EOF
+          Unofficial, modified build for Mali GPUs, packaged as adrenotools driver zips.
+
+          | File | Use |
+          |---|---|
+          | \`base\` | No tuning. Try this first in most apps. |
+          | \`safe\` | Tuned: less waiting, merged render passes. |
+          | \`fast\` | Tuned further. Fastest, most experimental. |
+
+          The tuned builds relax GPU synchronization. They may flicker or crash in some games. Back up your saves.
+
+          **MaliBridge by ASEbrahim** - https://github.com/ASEbrahim/MaliBridge
+          Built from https://github.com/$REPO/tree/$SHA with an added shim. This is not MaliBridge and is not endorsed by its author. Please do not report problems with this build upstream.
+
+          Licence: GPL-3.0-or-later. The source is attached.
+          EOF
+          gh release create "b$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            "$PACK_NAME"-*.zip "$PACK_NAME"-source-*.tar.gz NOTICE.txt LICENSE.txt --latest \
+            --repo "$GITHUB_REPOSITORY" --title "$PACK_NAME b$GITHUB_RUN_NUMBER" --notes-file notes.md
