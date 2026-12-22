@@ -19,9 +19,13 @@ Do not unzip it.
 ## Credits
 **MaliBridge by ASEbrahim** - https://github.com/ASEbrahim/MaliBridge
 
-AToolsBridge is a modified build. It is not MaliBridge and is not made or
-endorsed by its author. It is also not affiliated with the adrenotools project.
-Please do not report AToolsBridge problems upstream.
+The core of AToolsBridge is MaliBridge. It does the hard work of making desktop
+style Vulkan run on Mali GPUs. AToolsBridge adds the adrenotools packaging and
+its own GPU synchronization and render pass tuning on top.
+
+This is an unofficial, modified build. It is not an official MaliBridge release
+and is not made or endorsed by its author. Please do not report AToolsBridge
+problems upstream. It is also not affiliated with the adrenotools project.
 
 ## Licence
 GPL-3.0-or-later. Source is attached to every release.
