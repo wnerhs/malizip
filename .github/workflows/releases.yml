@@ -9,9 +9,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      PACK_NAME: Lapwing
+      PACK_NAME: AToolsBridge
       PACK_AUTHOR: Unofficial community build
-      PACK_TEXT: "Unofficial modified build. Based on MaliBridge by ASEbrahim - https://github.com/ASEbrahim/MaliBridge (GPL-3.0-or-later)"
+      PACK_TEXT: "Unofficial modified build with MaliBridge by ASEbrahim at its core - https://github.com/ASEbrahim/MaliBridge (GPL-3.0-or-later)"
       GH_TOKEN: ${{ github.token }}
       REPO: ASEbrahim/MaliBridge
       STABLE: ${{ github.repository_owner }}/malizip
@@ -75,16 +75,25 @@ jobs:
       - name: Write notice
         run: |
           {
-            echo "$PACK_NAME is an unofficial, modified build. It is not MaliBridge and is not made or endorsed by its author."
+            echo "$PACK_NAME is an unofficial, modified build with MaliBridge at its core."
+            echo "It is not an official MaliBridge release and is not made or endorsed by its author."
             echo
             echo "MaliBridge by ASEbrahim"
             echo "https://github.com/ASEbrahim/MaliBridge"
-            echo "Built from commit $SHA, combined with an added driver shim."
+            echo "Built from commit $SHA."
             echo
-            echo "Licence: GPL-3.0-or-later. Source and scripts: https://github.com/$GITHUB_REPOSITORY/releases"
-            if [ -f mb/NOTICE ]; then echo; echo "---- Upstream NOTICE ----"; cat mb/NOTICE; fi
+            echo "Changes: adrenotools packaging and an added driver shim with GPU"
+            echo "synchronization and render pass tuning."
+            echo
+            echo "Licence: GPL-3.0-or-later"
+            echo "Source and scripts: https://github.com/$GITHUB_REPOSITORY/releases"
+            if [ -f mb/NOTICE ]; then
+              echo
+              echo "---- Upstream NOTICE ----"
+              cat mb/NOTICE
+            fi
           } > NOTICE.txt
-          test -f mb/LICENSE && cp mb/LICENSE LICENSE.txt
+          cp mb/LICENSE LICENSE.txt
           cat NOTICE.txt
 
       - name: Build base
@@ -114,20 +123,29 @@ jobs:
       - name: Publish
         run: |
           cat > notes.md <<EOF
-          Unofficial, modified build for Mali GPUs, packaged as adrenotools driver zips.
+          Unofficial Vulkan driver packages for **Mali** GPUs, in adrenotools zip format. Not for Adreno GPUs.
+
+          ## Which file?
 
           | File | Use |
           |---|---|
-          | \`base\` | No tuning. Try this first in most apps. |
-          | \`safe\` | Tuned: less waiting, merged render passes. |
-          | \`fast\` | Tuned further. Fastest, most experimental. |
+          | \`base\` | No tuning. The most compatible one. Try this first. |
+          | \`safe\` | Less waiting between GPU jobs, merged render passes. |
+          | \`fast\` | Everything in \`safe\`, tuned further. Fastest, most experimental. |
 
-          The tuned builds relax GPU synchronization. They may flicker or crash in some games. Back up your saves.
+          Import the zip as a custom GPU driver. Do not unzip it.
+
+          \`safe\` and \`fast\` relax GPU synchronization, so some games may flicker or crash. If that happens, go back to \`base\`. Back up your saves. Tested only on a Mali-G925 (Immortalis) device.
+
+          ## Credits
 
           **MaliBridge by ASEbrahim** - https://github.com/ASEbrahim/MaliBridge
-          Built from https://github.com/$REPO/tree/$SHA with an added shim. This is not MaliBridge and is not endorsed by its author. Please do not report problems with this build upstream.
 
-          Licence: GPL-3.0-or-later. The source is attached.
+          MaliBridge is the core of this build (https://github.com/$REPO/tree/$SHA). $PACK_NAME adds the adrenotools packaging and its own tuning on top. This is an unofficial, modified build. It is not an official MaliBridge release and is not made or endorsed by its author. Please do not report problems with this build upstream.
+
+          ## Licence
+
+          GPL-3.0-or-later. The source is attached.
           EOF
           gh release create "b$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
             "$PACK_NAME"-*.zip "$PACK_NAME"-source-*.tar.gz NOTICE.txt LICENSE.txt --latest \
