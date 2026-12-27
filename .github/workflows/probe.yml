@@ -1,0 +1,28 @@
+name: Probe source
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/probe.yml]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          for TAG in v0.5.8 v0.5.9; do
+            mkdir -p "$TAG/src"
+            gh release download "$TAG" -R ASEbrahim/MaliBridge -p '*-bridge-source.tar.gz' -D "$TAG" || continue
+            tar -xzf "$TAG"/*.tar.gz -C "$TAG/src"
+            {
+              echo "## $TAG"
+              ls "$TAG"/*.tar.gz
+              echo '~~~'
+              (cd "$TAG/src" && find . -maxdepth 3 | sort | head -n 150)
+              echo '--- layer.cpp'
+              find "$TAG/src" -name layer.cpp
+              echo '--- targets'
+              grep -rnE 'add_library|add_subdirectory|shared_library' "$TAG/src" --include=CMakeLists.txt --include=meson.build | head -n 40 || true
+              echo '~~~'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
